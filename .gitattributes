@@ -1,4 +1,0 @@
-svrvpn-manager text eol=lf
-*.md text eol=lf
-*.yaml text eol=lf
-Dockerfile text eol=lf
