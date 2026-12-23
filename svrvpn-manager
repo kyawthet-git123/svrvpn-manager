@@ -1,0 +1,882 @@
+#!/bin/bash
+
+# ==========================================
+# SVRVPN MANAGER  (Hiddify + Outline)
+# Debian / Proxmox VE
+#
+# Design: the VPN client only opens a LOCAL proxy port.
+# Routing, firewall, SSH and Web UI are never touched.
+# While VPN is ON, downloads (apt, curl, wget, pip, git, npm)
+# go through the proxy. A safety guard stops the VPN if a
+# client ever changes routing / creates a tunnel interface.
+# ==========================================
+
+set -u
+
+SERVICE="svrvpn"
+CONF_DIR="/etc/svrvpn"
+STATE_DIR="/var/lib/svrvpn"
+SETTINGS="$CONF_DIR/svrvpn.conf"
+HID_SUB="$CONF_DIR/hiddify/subscription.txt"
+OUT_KEY="$CONF_DIR/outline/key.txt"
+OUT_CFG="$CONF_DIR/outline/config.json"
+STARTER="/usr/local/sbin/svrvpn-start"
+GUARD="/usr/local/sbin/svrvpn-guard"
+UNIT="/etc/systemd/system/svrvpn.service"
+APT_PROXY="/etc/apt/apt.conf.d/80svrvpn-proxy"
+PROFILE_FILE="/etc/profile.d/svrvpn-proxy.sh"
+TRIP_FILE="/run/svrvpn-guard.tripped"
+SUDOERS_FILE="/etc/sudoers.d/svrvpn-proxy"
+BASHRC="/etc/bash.bashrc"
+SYSTEMD_DIR="/etc/systemd/system"
+APP_SERVICES="docker containerd"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HID_PORT=12334
+OUT_PORT=1080
+
+# Never sent through the proxy (management / internal networks)
+NO_PROXY_BASE="localhost,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,.local,.lan,.internal,.svc,.cluster.local"
+
+# ---------- helpers ----------
+need_root() {
+    if [[ $EUID -ne 0 ]]; then
+        echo "Please run as root."
+        exit 1
+    fi
+}
+
+pause() {
+    echo
+    read -e -r -p "Press Enter to continue..."
+}
+
+conf_get() {
+    local v=""
+    [[ -f "$SETTINGS" ]] && v=$(grep -m1 "^$1=" "$SETTINGS" | cut -d= -f2-)
+    echo "${v:-${2:-}}"
+}
+
+conf_set() {
+    mkdir -p "$CONF_DIR"
+    touch "$SETTINGS"
+    grep -v "^$1=" "$SETTINGS" > "$SETTINGS.tmp" || true
+    echo "$1=$2" >> "$SETTINGS.tmp"
+    mv -f "$SETTINGS.tmp" "$SETTINGS"
+    chmod 600 "$SETTINGS"
+}
+
+get_active()   { conf_get ACTIVE hiddify; }
+set_active()   { conf_set ACTIVE "$1"; }
+active_label() { [[ "$(get_active)" == "outline" ]] && echo "Outline" || echo "Hiddify"; }
+active_port()  { [[ "$(get_active)" == "outline" ]] && echo "$OUT_PORT" || echo "$HID_PORT"; }
+
+arch_name() {
+    case "$(uname -m)" in
+        x86_64|amd64)  echo amd64 ;;
+        aarch64|arm64) echo arm64 ;;
+        *) echo "unsupported" ;;
+    esac
+}
+
+gh() { echo "${SVRVPN_GH_PROXY:-}$1"; }
+
+# If a VPN proxy (Hiddify/Outline) is already listening, use it for downloads
+dl_proxy() {
+    local p
+    for p in "$HID_PORT" "$OUT_PORT"; do
+        if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+            echo "http://127.0.0.1:$p"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# ---------- dependencies ----------
+pkg_install() {
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq &&
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+    elif command -v dnf >/dev/null 2>&1; then dnf install -y "$@"
+    elif command -v yum >/dev/null 2>&1; then yum install -y "$@"
+    elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install "$@"
+    elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm --needed "$@"
+    else return 1
+    fi
+}
+
+ensure_deps() {
+    local need=() P
+    command -v curl >/dev/null 2>&1 || need+=(curl)
+    command -v tar  >/dev/null 2>&1 || need+=(tar)
+    command -v base64 >/dev/null 2>&1 || need+=(coreutils)
+    [[ -d /etc/ssl/certs ]] || need+=(ca-certificates)
+
+    if (( ${#need[@]} )); then
+        echo "Installing: ${need[*]}"
+        pkg_install "${need[@]}" || {
+            echo "ERROR: dependency install failed. Install manually: ${need[*]}"
+            return 1
+        }
+    fi
+}
+
+# ---------- client install ----------
+find_hiddify() { command -v hiddify-core 2>/dev/null || { [[ -x /usr/bin/hiddify-core ]] && echo /usr/bin/hiddify-core; }; }
+find_singbox() { command -v sing-box 2>/dev/null; }
+
+install_hiddify() {
+    ensure_deps || return 1
+    local arch tmp P px=()
+    arch=$(arch_name)
+    tmp=$(mktemp -d)
+    P=$(dl_proxy)
+    if [[ -n "$P" ]]; then px=(-x "$P"); echo "Using proxy $P for download."; fi
+
+    if [[ "$arch" != "unsupported" ]] &&
+       curl "${px[@]+"${px[@]}"}" -fL --connect-timeout 15 --retry 3 -o "$tmp/h.tgz" \
+         "$(gh "https://github.com/hiddify/hiddify-core/releases/latest/download/hiddify-core-linux-$arch.tar.gz")" &&
+       tar -xzf "$tmp/h.tgz" -C "$tmp"; then
+        local bin
+        bin=$(find "$tmp" -type f -name hiddify-core | head -1)
+        if [[ -n "$bin" ]]; then
+            install -m 755 "$bin" /usr/local/bin/hiddify-core
+            rm -rf "$tmp"
+            echo "Hiddify Core installed: /usr/local/bin/hiddify-core"
+            return 0
+        fi
+    fi
+
+    echo "Release download failed, trying the official installer..."
+    rm -rf "$tmp"
+    if [[ -n "$P" ]]; then
+        https_proxy="$P" http_proxy="$P" bash <(curl -x "$P" -fsSL https://raw.githubusercontent.com/hiddify/hiddify-core/main/installer.sh)
+    else
+        bash <(curl -fsSL https://raw.githubusercontent.com/hiddify/hiddify-core/main/installer.sh)
+    fi
+    [[ -n "$(find_hiddify)" ]]
+}
+
+install_singbox() {
+    ensure_deps || return 1
+    local arch tag tmp bin P px=()
+    arch=$(arch_name)
+    [[ "$arch" == "unsupported" ]] && { echo "ERROR: unsupported CPU."; return 1; }
+    P=$(dl_proxy)
+    if [[ -n "$P" ]]; then px=(-x "$P"); echo "Using proxy $P for download."; fi
+
+    tag=$(curl "${px[@]+"${px[@]}"}" -fsIL -o /dev/null -w '%{url_effective}' --connect-timeout 15 \
+          https://github.com/SagerNet/sing-box/releases/latest | sed 's|.*/tag/||')
+    if [[ -z "$tag" || "$tag" == http* ]]; then
+        echo "ERROR: cannot find the latest sing-box version."
+        return 1
+    fi
+
+    tmp=$(mktemp -d)
+    echo "Downloading sing-box $tag ..."
+    curl "${px[@]+"${px[@]}"}" -fL --connect-timeout 15 --retry 3 -o "$tmp/s.tgz" \
+        "$(gh "https://github.com/SagerNet/sing-box/releases/download/$tag/sing-box-${tag#v}-linux-$arch.tar.gz")" &&
+    tar -xzf "$tmp/s.tgz" -C "$tmp" || { rm -rf "$tmp"; echo "ERROR: download failed. Turn VPN ON (Hiddify) first, then retry."; return 1; }
+
+    bin=$(find "$tmp" -type f -name sing-box | head -1)
+    [[ -n "$bin" ]] || { rm -rf "$tmp"; echo "ERROR: sing-box not found in archive."; return 1; }
+    install -m 755 "$bin" /usr/local/bin/sing-box
+    rm -rf "$tmp"
+    echo "sing-box installed: /usr/local/bin/sing-box"
+}
+
+install_clients() {
+    echo
+    echo " 1. Hiddify Core"
+    echo " 2. sing-box (needed for Outline)"
+    echo " 3. Both"
+    echo
+    local o
+    read -e -r -p "Install which? [1-3]: " o
+    case "$o" in
+        1) install_hiddify ;;
+        2) install_singbox ;;
+        3) install_hiddify; install_singbox ;;
+        *) echo "Cancelled." ;;
+    esac
+}
+
+# ---------- service + safety guard ----------
+setup_service() {
+    mkdir -p "$CONF_DIR" "$STATE_DIR/hiddify" "$STATE_DIR/outline"
+
+    cat > "$STARTER" <<'EOF'
+#!/bin/sh
+set -eu
+ACTIVE=hiddify
+[ -r /etc/svrvpn/svrvpn.conf ] && . /etc/svrvpn/svrvpn.conf
+case "$ACTIVE" in
+  hiddify)
+    BIN="$(command -v hiddify-core || echo /usr/bin/hiddify-core)"
+    SUB_URL="$(cat /etc/svrvpn/hiddify/subscription.txt)"
+    exec "$BIN" -D /var/lib/svrvpn/hiddify run -c "$SUB_URL" --log info ;;
+  outline)
+    exec /usr/local/bin/sing-box -D /var/lib/svrvpn/outline run -c /etc/svrvpn/outline/config.json ;;
+  *) echo "Unknown client: $ACTIVE" >&2; exit 1 ;;
+esac
+EOF
+    chmod 700 "$STARTER"
+
+    cat > "$GUARD" <<'EOF'
+#!/bin/sh
+# Safety guard: protects SSH / Web UI / management access.
+SNAP=/run/svrvpn-guard.snapshot
+TRIP=/run/svrvpn-guard.tripped
+APT_PROXY="${SVRVPN_APT_PROXY:-/etc/apt/apt.conf.d/80svrvpn-proxy}"
+PROFILE="${SVRVPN_PROFILE:-/etc/profile.d/svrvpn-proxy.sh}"
+
+state() {
+    command -v ip >/dev/null 2>&1 || { echo "no-ip"; return; }
+    echo "## default routes"
+    ip route show default 2>/dev/null
+    ip -6 route show default 2>/dev/null
+    echo "## policy rules"
+    ip rule show 2>/dev/null
+    ip -6 rule show 2>/dev/null
+    echo "## tunnel interfaces"
+    ls /sys/class/net 2>/dev/null | grep -E '^(tun|utun|sing|hiddify|wg|ppp)' | sort
+}
+
+case "${1:-}" in
+  snapshot)
+    rm -f "$TRIP"
+    state > "$SNAP"
+    ;;
+  check)
+    sleep "${SVRVPN_GUARD_WAIT:-8}"
+    if [ "$(state)" != "$(cat "$SNAP" 2>/dev/null)" ]; then
+        echo "VPN client changed routing or created a tunnel interface. Stopped by safety guard to protect SSH / management access." > "$TRIP"
+        logger -t svrvpn "$(cat "$TRIP")" 2>/dev/null
+        systemctl disable svrvpn >/dev/null 2>&1
+        systemctl stop --no-block svrvpn
+    fi
+    ;;
+  cleanup)
+    rm -f "$APT_PROXY" "$PROFILE"
+    ;;
+esac
+exit 0
+EOF
+    chmod 700 "$GUARD"
+
+    cat > "$UNIT" <<EOF
+[Unit]
+Description=SVRVPN client service (Hiddify / Outline)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/svrvpn-guard snapshot
+ExecStart=/usr/local/sbin/svrvpn-start
+ExecStartPost=/usr/local/sbin/svrvpn-guard check
+ExecStartPost=-/bin/bash "$SELF" apply
+ExecStopPost=/usr/local/sbin/svrvpn-guard cleanup
+Restart=on-failure
+RestartSec=10s
+LimitNOFILE=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "$UNIT"
+
+    systemctl daemon-reload
+    systemctl enable "$SERVICE" >/dev/null 2>&1
+}
+
+# ---------- proxy for downloads (no routing changes) ----------
+no_proxy_list() {
+    local extra
+    extra=$(conf_get NO_PROXY_EXTRA)
+    if [[ -n "$extra" ]]; then
+        echo "$NO_PROXY_BASE,$extra"
+    else
+        echo "$NO_PROXY_BASE"
+    fi
+}
+
+proxy_on() {
+    local port="$1" np
+    np=$(no_proxy_list)
+
+    # APT (Debian / Ubuntu / Proxmox only)
+    if [[ -d "${APT_PROXY%/*}" ]]; then
+    cat > "$APT_PROXY" <<EOF
+Acquire::http::Proxy "http://127.0.0.1:$port";
+Acquire::https::Proxy "http://127.0.0.1:$port";
+EOF
+    fi
+
+    # New bash login shells: curl, wget, pip, git, npm ...
+    # Only exported while the proxy port is really open (fails safe).
+    cat > "$PROFILE_FILE" <<EOF
+# Managed by svrvpn-manager - removed when VPN is OFF
+if [ -n "\${BASH_VERSION:-}" ] && (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
+    export http_proxy="http://127.0.0.1:$port" https_proxy="http://127.0.0.1:$port"
+    export HTTP_PROXY="\$http_proxy" HTTPS_PROXY="\$https_proxy"
+    export no_proxy="$np" NO_PROXY="$np"
+fi
+EOF
+    chmod 644 "$PROFILE_FILE"
+
+    # Non-login interactive shells (su, web console, tmux)
+    [[ -f "$BASHRC" || ! -f /etc/bashrc ]] || BASHRC=/etc/bashrc
+    if [[ -f "$BASHRC" ]] && ! grep -q "svrvpn-proxy" "$BASHRC"; then
+        echo "[ -r $PROFILE_FILE ] && . $PROFILE_FILE" >> "$BASHRC"
+    fi
+
+    # Keep the proxy variables through sudo
+    if command -v visudo >/dev/null 2>&1; then
+        echo 'Defaults env_keep += "http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY"' > "$SUDOERS_FILE.tmp"
+        chmod 440 "$SUDOERS_FILE.tmp"
+        if visudo -cf "$SUDOERS_FILE.tmp" >/dev/null 2>&1; then
+            mv -f "$SUDOERS_FILE.tmp" "$SUDOERS_FILE"
+        else
+            rm -f "$SUDOERS_FILE.tmp"
+        fi
+    fi
+
+    return 0
+}
+
+proxy_off() {
+    rm -f "$APT_PROXY" "$PROFILE_FILE" "$SUDOERS_FILE"
+    local svc
+    for svc in $APP_SERVICES; do
+        rm -f "$SYSTEMD_DIR/$svc.service.d/svrvpn-proxy.conf"
+    done
+    systemctl daemon-reload
+}
+
+# ---------- Container images: download on host, then import ----------
+# No daemon restart, no daemon config change, existing tags are never replaced.
+IMG_DIR="/var/tmp/svrvpn-images"
+
+full_name() {
+    local n="$1" last="${1##*/}"
+    [[ "$n" != *@* && "$n" =~ ^[A-Za-z0-9._:/-]+$ && "$n" != -* ]] || return 1
+    [[ "$last" == *:* && "${last##*:}" != latest ]] || return 1
+    if [[ "$n" != */* ]]; then echo "docker.io/library/$n"
+    elif [[ "${n%%/*}" != *[.:]* && "${n%%/*}" != localhost ]]; then echo "docker.io/$n"
+    else echo "$n"; fi
+}
+
+disk_ok() {
+    local used
+    used=$(df --output=pcent "$1" 2>/dev/null | tail -n1 | tr -dc '0-9')
+    [[ -n "$used" ]] && (( used < 75 )) && return 0
+    echo "STOP: disk of $1 is ${used:-unknown}% used (limit 75%)."
+    return 1
+}
+
+# 0 = exists, 1 = not there, 2 = cannot check
+image_exists() {
+    local out
+    if [[ "$1" == docker ]]; then
+        docker info >/dev/null 2>&1 || return 2
+        docker image inspect "$2" >/dev/null 2>&1
+    else
+        out=$(ctr -n k8s.io images ls -q "name==$2" 2>/dev/null) || return 2
+        [[ -n "$out" ]]
+    fi
+}
+
+import_tar() {
+    local target="$1" file="$2" tags t name rc root
+    [[ "$target" == docker || "$target" == k8s ]] || { echo "Target must be docker or k8s."; return 1; }
+    [[ -f "$file" ]] || { echo "File not found: $file"; return 1; }
+    tags=$(tar -xOf "$file" manifest.json 2>/dev/null |
+        python3 -c 'import json,sys; [print(t) for i in json.load(sys.stdin) for t in i.get("RepoTags") or []]' 2>/dev/null)
+    [[ -n "$tags" ]] || { echo "STOP: no image tag found in $file."; return 1; }
+    for t in $tags; do
+        name=$(full_name "$t") || { echo "STOP: unsupported tag $t"; return 1; }
+        image_exists "$target" "$name"; rc=$?
+        (( rc == 2 )) && { echo "STOP: cannot talk to $target."; return 1; }
+        (( rc == 0 )) && { echo "SKIP: $name already exists, not replaced."; return 0; }
+    done
+    if [[ "$target" == docker ]]; then
+        root=$(docker info -f '{{.DockerRootDir}}') && disk_ok "$root" || return 1
+        docker load -i "$file"
+    else
+        disk_ok /var/lib/containerd || return 1
+        ctr -n k8s.io images import "$file"
+    fi
+}
+
+# image_get docker|k8s|file NAME:TAG
+image_get() {
+    local target="$1" name file port url rc
+    case "$target" in docker|k8s|file) ;; *) echo "Target must be docker, k8s or file."; return 1 ;; esac
+    name=$(full_name "${2:-}") || { echo "Give a fixed version, e.g. nginx:1.27 (not latest)."; return 1; }
+    systemctl is-active --quiet "$SERVICE" || { echo "VPN is OFF. Turn VPN ON first."; return 1; }
+    command -v skopeo >/dev/null 2>&1 || {
+        echo "skopeo is not installed. Install package 'skopeo' with apt / dnf / yum / zypper,"
+        echo "and review what it will change before confirming."
+        return 1
+    }
+    if [[ "$target" != file ]]; then
+        image_exists "$target" "$name"; rc=$?
+        (( rc == 2 )) && { echo "STOP: cannot talk to $target."; return 1; }
+        (( rc == 0 )) && { echo "SKIP: $name already exists."; return 0; }
+    fi
+    mkdir -p -m 700 "$IMG_DIR"
+    disk_ok "$IMG_DIR" || return 1
+    file="$IMG_DIR/$(echo "$name" | tr '/:' '__').tar"
+    url="http://127.0.0.1:$(active_port)"
+    rm -f "$file.part"
+    echo "Downloading $name ..."
+    if ! env "http_proxy=$url" "https_proxy=$url" "HTTPS_PROXY=$url" \
+            skopeo copy "docker://$name" "docker-archive:$file.part:$name"; then
+        rm -f "$file.part"; echo "Download failed. Nothing was imported."; return 1
+    fi
+    mv -f "$file.part" "$file"
+    if [[ "$target" == file ]]; then echo "Saved: $file"; return 0; fi
+    if import_tar "$target" "$file"; then rm -f "$file"; else echo "File kept: $file"; return 1; fi
+}
+
+# All images kubeadm needs for one Kubernetes version
+kubeadm_images() {
+    local ver="${1:-}" list img fail=0
+    [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Give a version, e.g. v1.31.4"; return 1; }
+    list=$(kubeadm config images list --kubernetes-version "$ver") || return 1
+    for img in $list; do image_get k8s "$img" || fail=1; done
+    return $fail
+}
+
+image_menu() {
+    local t n
+    read -e -r -p "Target (docker / k8s / file): " t
+    read -e -r -p "Image name:version (e.g. nginx:1.27): " n
+    image_get "$t" "$n"
+}
+
+# Run by systemd after every start (boot / auto-restart)
+apply_proxy() {
+    local port i
+    port=$(active_port)
+    for i in $(seq 1 30); do
+        [[ -f "$TRIP_FILE" ]] && return 0
+        if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+            proxy_on "$port"
+            return 0
+        fi
+        sleep 2
+    done
+    return 0
+}
+
+set_extra_noproxy() {
+    echo
+    echo "Hosts / networks that must NEVER use the VPN proxy."
+    echo "Already excluded: private ranges (10/8, 172.16/12, 192.168/16), localhost, .local, .lan, .internal"
+    echo "Current extra : $(conf_get NO_PROXY_EXTRA '(none)')"
+    echo
+    echo "Example: 203.0.113.0/24,mirror.example.com,.corp.example"
+    echo "Enter '-' to clear."
+    echo
+    local v
+    read -e -r -p "Extra NO_PROXY: " v
+    [[ -n "$v" ]] || { echo "Cancelled."; return 0; }
+    if [[ "$v" == "-" ]]; then
+        conf_set NO_PROXY_EXTRA ""
+        echo "Cleared."
+    elif [[ "$v" =~ ^[A-Za-z0-9._,:/*-]+$ ]]; then
+        conf_set NO_PROXY_EXTRA "$v"
+        echo "Saved."
+    else
+        echo "ERROR: only letters, digits and . _ , : / * - are allowed (no spaces)."
+        return 1
+    fi
+    if systemctl is-active --quiet "$SERVICE"; then
+        proxy_on "$(active_port)"
+        echo "Applied. Open a new shell to pick it up."
+    fi
+}
+
+# ---------- Hiddify subscription ----------
+change_hiddify_url() {
+    echo
+    echo "Enter your Hiddify Subscription URL."
+    echo "The URL will be visible while typing."
+    echo
+
+    local URL
+    read -e -r -p "Subscription URL: " URL
+
+    if [[ ! "$URL" =~ ^https?://[^[:space:]]+$ ]]; then
+        echo "ERROR: Invalid Subscription URL."
+        return 1
+    fi
+
+    echo
+    echo "URL entered:"
+    echo "$URL"
+    echo
+
+    local CONFIRM
+    read -e -r -p "Save URL? (y/n): " CONFIRM
+    [[ "$CONFIRM" == "y" || "$CONFIRM" == "Y" ]] || { echo "Cancelled."; return 0; }
+
+    mkdir -p "$CONF_DIR/hiddify"
+    printf '%s\n' "$URL" > "$HID_SUB"
+    chmod 600 "$HID_SUB"
+    echo "Hiddify subscription saved."
+    restart_if_active hiddify
+}
+
+# ---------- Outline key ----------
+b64dec() {
+    local s
+    s=$(printf '%s' "$1" | tr '_-' '/+' | tr -d '\r\n ')
+    while (( ${#s} % 4 )); do s="${s}="; done
+    printf '%s' "$s" | base64 -d 2>/dev/null
+}
+
+jesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+# sets SS_METHOD SS_PASS SS_HOST SS_PORT
+parse_ss() {
+    local k="${1#ss://}" q="" ui hp d
+    k="${k%%#*}"
+    if [[ "$k" == *\?* ]]; then q="${k#*\?}"; k="${k%%\?*}"; fi
+    k="${k%/}"
+
+    if [[ "$k" == *@* ]]; then
+        ui="${k%@*}"; hp="${k##*@}"
+        [[ "$ui" == *:* ]] || ui=$(b64dec "$ui")
+    else
+        d=$(b64dec "$k"); ui="${d%@*}"; hp="${d##*@}"
+    fi
+
+    SS_METHOD="${ui%%:*}"
+    SS_PASS="${ui#*:}"
+    SS_PORT="${hp##*:}"
+    SS_HOST="${hp%:*}"; SS_HOST="${SS_HOST#[}"; SS_HOST="${SS_HOST%]}"
+
+    if [[ ! "$SS_PORT" =~ ^[0-9]+$ || -z "$SS_HOST" || -z "$SS_METHOD" || -z "$SS_PASS" ]]; then
+        echo "ERROR: invalid ss:// key."
+        return 1
+    fi
+    [[ "$q" == *prefix=* ]] && echo "WARNING: this key uses an Outline 'prefix'; sing-box ignores it, the server may reject the connection."
+    return 0
+}
+
+json_val() {
+    printf '%s' "$BODY" | tr -d '\n' | sed -n 's/.*"'"$1"'" *: *"\{0,1\}\([^",}]*\).*/\1/p'
+}
+
+resolve_outline() {
+    local key="$1" url
+    case "$key" in
+        ss://*) parse_ss "$key" ;;
+        ssconf://*|https://*)
+            url="$key"
+            [[ "$url" == ssconf://* ]] && url="https://${url#ssconf://}"
+            url="${url%%#*}"
+            BODY=$(curl -fsS --connect-timeout 15 -m 30 "$url") || { echo "ERROR: cannot fetch dynamic key."; return 1; }
+            if [[ "$BODY" == ss://* ]]; then
+                parse_ss "$(printf '%s' "$BODY" | head -1 | tr -d '\r')"
+            else
+                SS_HOST=$(json_val server); SS_PORT=$(json_val server_port)
+                SS_PASS=$(json_val password); SS_METHOD=$(json_val method)
+                if [[ -z "$SS_HOST" || -z "$SS_PORT" || -z "$SS_PASS" || -z "$SS_METHOD" ]]; then
+                    echo "ERROR: unrecognised dynamic key response."
+                    return 1
+                fi
+            fi ;;
+        *) echo "ERROR: key must start with ss:// or ssconf://"; return 1 ;;
+    esac
+}
+
+write_outline_config() {
+    mkdir -p "$CONF_DIR/outline"
+    cat > "$OUT_CFG" <<EOF
+{
+  "log": { "level": "info" },
+  "inbounds": [
+    { "type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": $OUT_PORT }
+  ],
+  "outbounds": [
+    { "type": "shadowsocks", "tag": "outline",
+      "server": "$(jesc "$SS_HOST")", "server_port": $SS_PORT,
+      "method": "$(jesc "$SS_METHOD")", "password": "$(jesc "$SS_PASS")" }
+  ]
+}
+EOF
+    chmod 600 "$OUT_CFG"
+}
+
+change_outline_key() {
+    echo
+    echo "Enter your Outline access key (ss:// or ssconf://)."
+    echo "The key will be visible while typing."
+    echo
+
+    local KEY
+    read -e -r -p "Outline key: " KEY
+    [[ -n "$KEY" ]] || { echo "Cancelled."; return 0; }
+
+    resolve_outline "$KEY" || return 1
+
+    echo
+    echo "Server : $SS_HOST:$SS_PORT"
+    echo "Method : $SS_METHOD"
+    echo
+
+    local CONFIRM
+    read -e -r -p "Save key? (y/n): " CONFIRM
+    [[ "$CONFIRM" == "y" || "$CONFIRM" == "Y" ]] || { echo "Cancelled."; return 0; }
+
+    mkdir -p "$CONF_DIR/outline"
+    printf '%s\n' "$KEY" > "$OUT_KEY"
+    chmod 600 "$OUT_KEY"
+    write_outline_config
+    echo "Outline key saved."
+    restart_if_active outline
+}
+
+restart_if_active() {
+    if systemctl is-active --quiet "$SERVICE" && [[ "$(get_active)" == "$1" ]]; then
+        local C
+        read -e -r -p "VPN is running. Restart to apply? (y/n): " C
+        [[ "$C" == "y" || "$C" == "Y" ]] && vpn_on
+    fi
+}
+
+switch_client() {
+    echo
+    echo " 1. Hiddify"
+    echo " 2. Outline"
+    echo
+    local o new
+    read -e -r -p "Select client [1-2]: " o
+    case "$o" in
+        1) new=hiddify ;;
+        2) new=outline ;;
+        *) echo "Cancelled."; return 0 ;;
+    esac
+
+    local was=0
+    systemctl is-active --quiet "$SERVICE" && was=1
+    (( was )) && vpn_off
+
+    set_active "$new"
+    echo "Active client: $(active_label)"
+    (( was )) && vpn_on
+    return 0
+}
+
+# ---------- VPN control ----------
+check_ready() {
+    local a
+    a=$(get_active)
+    if [[ "$a" == "hiddify" ]]; then
+        [[ -n "$(find_hiddify)" ]] || { echo "ERROR: Hiddify Core not installed. Use menu 8 (Install clients)."; return 1; }
+        [[ -s "$HID_SUB" ]]       || { echo "ERROR: Hiddify subscription not set. Use menu 1."; return 1; }
+    else
+        [[ -n "$(find_singbox)" ]] || { echo "ERROR: sing-box not installed. Use menu 8 (Install clients)."; return 1; }
+        [[ -s "$OUT_CFG" ]]        || { echo "ERROR: Outline key not set. Use menu 2."; return 1; }
+    fi
+}
+
+vpn_on() {
+    check_ready || return 1
+    local port i
+    port=$(active_port)
+
+    # stop the old hiddify-manager service if it still exists (same port)
+    if systemctl list-unit-files hiddify-core.service --no-legend 2>/dev/null | grep -q hiddify-core; then
+        systemctl disable --now hiddify-core >/dev/null 2>&1 || true
+    fi
+
+    setup_service
+    rm -f "$TRIP_FILE"
+    proxy_off
+    echo "Starting $(active_label) VPN..."
+    echo "(Safety guard is checking routing for ~10 seconds)"
+
+    systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
+    systemctl restart "$SERVICE" --no-block
+
+    echo "Waiting for proxy..."
+    for i in $(seq 1 40); do
+        if [[ -f "$TRIP_FILE" ]]; then
+            echo
+            echo "STOPPED BY SAFETY GUARD:"
+            cat "$TRIP_FILE"
+            echo "Your SSH / Web UI / routing were not kept changed. Use a proxy-only config."
+            return 1
+        fi
+        if systemctl is-active --quiet "$SERVICE" &&
+           curl -sS -I --connect-timeout 3 \
+             -x "http://127.0.0.1:$port" \
+             https://deb.debian.org >/dev/null 2>&1; then
+
+            proxy_on "$port"
+            echo
+            echo "VPN ON - SUCCESS ($(active_label), port $port)"
+            echo "APT Proxy ENABLED"
+            echo "Shell Proxy ENABLED (new bash shells; current shell: source $PROFILE_FILE)"
+            echo "Routing / SSH / Web UI: untouched"
+            return 0
+        fi
+        sleep 2
+    done
+
+    echo "VPN startup or proxy test failed."
+    journalctl -u "$SERVICE" -n 20 --no-pager
+    return 1
+}
+
+vpn_off() {
+    echo "Stopping VPN..."
+
+    if systemctl list-unit-files "$SERVICE.service" --no-legend 2>/dev/null | grep -q "$SERVICE"; then
+        systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
+    fi
+
+    proxy_off
+
+    echo "VPN OFF"
+    echo "APT Proxy DISABLED"
+    echo "Shell Proxy DISABLED (already-open shells: unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY)"
+}
+
+vpn_status() {
+    local port
+    port=$(active_port)
+
+    echo
+    echo "Active client: $(active_label)"
+    systemctl status "$SERVICE" --no-pager -l 2>&1 | head -15
+
+    echo
+    if ss -lnt | grep -q ":$port "; then
+        echo "Proxy Port $port: LISTENING"
+    else
+        echo "Proxy Port $port: NOT LISTENING"
+    fi
+
+    [[ -f "$APT_PROXY" ]]     && echo "APT Proxy  : ENABLED" || echo "APT Proxy  : DISABLED"
+    [[ -f "$PROFILE_FILE" ]]  && echo "Shell Proxy: ENABLED" || echo "Shell Proxy: DISABLED"
+    echo "NO_PROXY extra: $(conf_get NO_PROXY_EXTRA '(none)')"
+
+    if [[ -f "$TRIP_FILE" ]]; then
+        echo
+        echo "SAFETY GUARD TRIPPED: $(cat "$TRIP_FILE")"
+    fi
+}
+
+test_connection() {
+    local port direct via
+    port=$(active_port)
+    echo "Testing $(active_label) Proxy (127.0.0.1:$port)..."
+
+    direct=$(curl -fsS --noproxy '*' -m 10 https://api.ipify.org 2>/dev/null || true)
+    via=$(curl -fsS -x "http://127.0.0.1:$port" -m 15 https://api.ipify.org 2>/dev/null || true)
+
+    echo "Direct IP : ${direct:-unknown}"
+    echo "Proxy  IP : ${via:-FAILED}"
+
+    if [[ -z "$via" ]]; then
+        echo "Proxy connection FAILED."
+        return 1
+    fi
+    if [[ "$via" != "$direct" ]]; then
+        echo "Proxy connection SUCCESS."
+    else
+        echo "WARNING: Proxy IP equals direct IP."
+    fi
+}
+
+# ---------- menu ----------
+main_menu() {
+    while true; do
+        clear
+
+        echo "======================================"
+        echo "      SVRVPN MANAGER (Hiddify/Outline)"
+        echo "======================================"
+        echo
+
+        if systemctl is-active --quiet "$SERVICE"; then
+            echo "VPN STATUS  : ON"
+        else
+            echo "VPN STATUS  : OFF"
+        fi
+        echo "CLIENT      : $(active_label)"
+        [[ -f "$APT_PROXY" ]]    && echo "APT PROXY   : ENABLED" || echo "APT PROXY   : DISABLED"
+        [[ -f "$PROFILE_FILE" ]] && echo "SHELL PROXY : ENABLED" || echo "SHELL PROXY : DISABLED"
+        [[ -f "$TRIP_FILE" ]]    && echo "GUARD       : TRIPPED (see Status)"
+
+        echo
+        echo "--------------------------------------"
+        echo " 1. Setup / Change Hiddify Subscription URL"
+        echo " 2. Setup / Change Outline Key"
+        echo " 3. Switch Client (Hiddify / Outline)"
+        echo " 4. VPN ON"
+        echo " 5. VPN OFF"
+        echo " 6. VPN Status"
+        echo " 7. Test VPN Connection"
+        echo " 8. Install / Update Clients"
+        echo " 9. Extra NO_PROXY (internal / management)"
+        echo "10. Download image -> Docker / Kubernetes"
+        echo "11. Download kubeadm images"
+        echo " 0. Exit"
+        echo "--------------------------------------"
+        echo
+
+        local OPTION
+        read -e -r -p "Select option: " OPTION
+
+        case "$OPTION" in
+            1) change_hiddify_url; pause ;;
+            2) change_outline_key; pause ;;
+            3) switch_client; pause ;;
+            4) vpn_on; pause ;;
+            5) vpn_off; pause ;;
+            6) vpn_status; pause ;;
+            7) test_connection; pause ;;
+            8) install_clients; pause ;;
+            9) set_extra_noproxy; pause ;;
+            10) image_menu; pause ;;
+            11) read -e -r -p "Kubernetes version (e.g. v1.31.4): " V; kubeadm_images "$V"; pause ;;
+            0) exit 0 ;;
+            *) echo "Invalid option."; pause ;;
+        esac
+    done
+}
+
+main() {
+    need_root
+
+    # migrate subscription saved by the old hiddify-manager script
+    if [[ -s /etc/hiddify-core/subscription.txt && ! -s "$HID_SUB" ]]; then
+        mkdir -p "$CONF_DIR/hiddify"
+        cp /etc/hiddify-core/subscription.txt "$HID_SUB"
+        chmod 600 "$HID_SUB"
+    fi
+
+    case "${1:-menu}" in
+        menu)   main_menu ;;
+        on)     vpn_on ;;
+        apply)  apply_proxy ;;
+        image)   shift; image_get "${1:-}" "${2:-}" ;;
+        load)    shift; import_tar "${1:-}" "${2:-}" ;;
+        kubeadm-images) shift; kubeadm_images "${1:-}" ;;
+        off)    vpn_off ;;
+        status) vpn_status ;;
+        test)   test_connection ;;
+        *) echo "Usage: svrvpn-manager [menu|on|off|status|test|image|load|kubeadm-images]"; exit 1 ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
