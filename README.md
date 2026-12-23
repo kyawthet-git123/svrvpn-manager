@@ -29,8 +29,8 @@ curl -fL -o svrvpn-manager https://raw.githubusercontent.com/kyawthet-git123/svr
 နည်း ၂: `git`
 
 ```bash
-git clone https://github.com/kyawthet-git123/REPO.git
-cd REPO
+git clone https://github.com/kyawthet-git123/svrvpn-manager.git
+cd svrvpn-manager
 ```
 
 ## Install နဲ့ Run
