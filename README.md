@@ -23,7 +23,7 @@ Server တစ်ခုလုံးကို VPN ထဲ မထည့်ပါဘ�
 နည်း ၁: `curl`
 
 ```bash
-curl -fL -o svrvpn-manager https://raw.githubusercontent.com/kyawthet-git123/REPO/main/svrvpn-manager
+curl -fL -o svrvpn-manager https://raw.githubusercontent.com/kyawthet-git123/svrvpn-manager/main/svrvpn-manager
 ```
 
 နည်း ၂: `git`
